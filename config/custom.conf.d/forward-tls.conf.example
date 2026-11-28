@@ -1,0 +1,11 @@
+# Forward all queries over DNS over TLS instead of resolving them recursively.
+# Your ISP can no longer see your queries, but the upstream provider sees all of them.
+# Unbound still validates DNSSEC itself.
+# To use it, copy this file to a *.conf file in /etc/unbound/custom.conf.d/.
+
+forward-zone:
+    name: "."
+    forward-tls-upstream: yes
+    # Quad9, https://quad9.net. The name after # is checked against the server's certificate.
+    forward-addr: 9.9.9.9@853#dns.quad9.net
+    forward-addr: 149.112.112.112@853#dns.quad9.net

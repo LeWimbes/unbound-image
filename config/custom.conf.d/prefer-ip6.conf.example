@@ -1,0 +1,7 @@
+# Prefer IPv6 to reach authoritative servers.
+# Useful if your IPv4 connection is shared with other customers (CGNAT, DS-Lite) and IPv6 is native.
+# Needs IPv6 in the container, e.g. `enable_ipv6: true` on its Docker network.
+# To use it, copy this file to a *.conf file in /etc/unbound/custom.conf.d/.
+
+server:
+    prefer-ip6: yes
