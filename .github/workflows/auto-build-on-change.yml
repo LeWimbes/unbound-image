@@ -1,0 +1,219 @@
+name: Publish Docker image
+
+# Checks for updates of Unbound or the Alpine packages built into it and, if needed,
+# builds and tests the image on every platform and then publishes it.
+on:
+  schedule:
+    - cron: "40 4 * * *"
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - Dockerfile
+      - justfile
+      - nlnetlabs-releases-g2.asc
+      - config/**
+      - licenses/**
+      - .github/workflows/auto-build-on-change.yml
+  # Build and test only, see the build-and-push job.
+  pull_request:
+    paths:
+      - Dockerfile
+      - justfile
+      - nlnetlabs-releases-g2.asc
+      - config/**
+      - licenses/**
+      - .github/workflows/auto-build-on-change.yml
+
+# Jobs opt into the permissions they need.
+permissions: {}
+
+concurrency:
+  # Pull requests get their own group, so they never hold back or cancel a publish run.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DOCKERHUB_REPO: lewimbes/unbound
+  GHCR_REPO: ghcr.io/lewimbes/unbound
+  # Records everything the published image was built from (see `just build-inputs`).
+  BUILD_INPUTS_LABEL: io.github.lewimbes.unbound-image.build-inputs
+
+jobs:
+  check-updates:
+    name: Check for updates
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the code
+    outputs:
+      needs-updating: ${{ steps.check.outputs.needs-updating }}
+      unbound-version: ${{ steps.check.outputs.unbound-version }}
+      build-inputs: ${{ steps.check.outputs.build-inputs }}
+      build-time: ${{ steps.check.outputs.build-time }}
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install just
+        uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+        with:
+          tool: just
+
+      # Resolved once, so the tests, the published image and its label all use the same Unbound version.
+      - name: Compare build inputs with the published image
+        id: check
+        run: |
+          set -euo pipefail
+          version=$(just latest-version)
+          current=$(just build-inputs "$version")
+          # Empty if the image or its label doesn't exist yet, which counts as an update.
+          published=$(docker buildx imagetools inspect "$GHCR_REPO:latest" --format '{{json .Image}}' 2>/dev/null |
+            jq -r --arg label "$BUILD_INPUTS_LABEL" '."linux/amd64".config.Labels[$label] // ""' || true)
+          changed=$(comm -13 <(tr ' ' '\n' <<< "$published" | sort) <(tr ' ' '\n' <<< "$current" | sort) | paste -sd ' ' -)
+          if [ "$current" = "$published" ]; then needs_updating=false; else needs_updating=true; fi
+          {
+            echo "unbound-version=$version"
+            echo "build-inputs=$current"
+            echo "needs-updating=$needs_updating"
+            # The immutable tag, e.g. 1.26.2-20261126.0440.
+            echo "build-time=$(date -u +%Y%m%d.%H%M)"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "- Published: \`${published:-none}\`"
+            echo "- Current: \`$current\`"
+            echo "- Changed: \`${changed:-nothing}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Changed build inputs: ${changed:-nothing}"
+
+  test:
+    name: Test (${{ matrix.arch }})
+    needs: check-updates
+    # Run if it's a manual trigger, a code push or pull request, or if any build input changed
+    if: github.event_name != 'schedule' || needs.check-updates.outputs.needs-updating == 'true'
+    strategy:
+      matrix:
+        # Native runners, so each image is built and run without emulation.
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read # check out the code
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install just
+        uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+        with:
+          tool: just
+
+      - name: Build image
+        env:
+          UNBOUND_VERSION: ${{ needs.check-updates.outputs.unbound-version }}
+        run: just build "$UNBOUND_VERSION"
+
+      - name: Test image
+        env:
+          UNBOUND_VERSION: ${{ needs.check-updates.outputs.unbound-version }}
+        run: just test "$UNBOUND_VERSION"
+
+  build-and-push:
+    name: Build and Push Docker image
+    needs: [check-updates, test]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: dockerhub
+    permissions:
+      packages: write # push images to GHCR and attach the attestation to them
+      contents: read
+      attestations: write # create the build provenance attestation
+      id-token: write # mint the OIDC token the attestation is signed with
+
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The arm64 image is compiled under emulation, which takes a few minutes longer.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to the GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels, annotations) for Docker
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        env:
+          # GHCR reads the description of a multi-arch image from the index annotations.
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+        with:
+          images: |
+            ${{ env.DOCKERHUB_REPO }}
+            ${{ env.GHCR_REPO }}
+          # Every build is the latest Unbound.
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.check-updates.outputs.unbound-version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.check-updates.outputs.unbound-version }}
+            type=semver,pattern={{major}},value=${{ needs.check-updates.outputs.unbound-version }}
+            type=raw,value=latest
+            # Never moves, so a build can be pinned and rolled back to, e.g. 1.26.2-20261126.0440.
+            type=raw,value=${{ needs.check-updates.outputs.unbound-version }}-${{ needs.check-updates.outputs.build-time }}
+          labels: |
+            org.opencontainers.image.title=unbound
+            org.opencontainers.image.description=Unbound, a validating, recursive DNS resolver, as a fully static binary in an otherwise empty image
+            org.opencontainers.image.licenses=BSD-3-Clause AND Apache-2.0 AND MIT
+            ${{ env.BUILD_INPUTS_LABEL }}=${{ needs.check-updates.outputs.build-inputs }}
+          annotations: |
+            org.opencontainers.image.title=unbound
+            org.opencontainers.image.description=Unbound, a validating, recursive DNS resolver, as a fully static binary in an otherwise empty image
+            org.opencontainers.image.licenses=BSD-3-Clause AND Apache-2.0 AND MIT
+
+      - name: Build and push Docker images
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          platforms: |
+            linux/amd64
+            linux/arm64
+          build-args: |
+            UNBOUND_VERSION=${{ needs.check-updates.outputs.unbound-version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          # Attached to the image in the registry, next to the GitHub attestation below.
+          sbom: true
+          provenance: mode=max
+
+      - name: Generate artifact attestation
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.GHCR_REPO }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
