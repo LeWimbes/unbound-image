@@ -1,5 +1,5 @@
 # Builds a fully static Unbound on Alpine and copies it into an otherwise empty image.
-FROM alpine:3.24 AS build
+FROM alpine:3.25 AS build
 
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 
